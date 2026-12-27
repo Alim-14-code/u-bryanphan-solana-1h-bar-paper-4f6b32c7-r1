@@ -1,241 +1,226 @@
-import sys, os
+"""Deterministic Solana 1H capitulation-dip trading bot."""
+import os
+import sys
 
-# Insert vendor directory relative to this file
-vendor_dir = os.path.join(os.path.dirname(__file__), 'vendor')
-if vendor_dir not in sys.path:
-    sys.path.insert(0, vendor_dir)
-
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
-from decimal import Decimal
 
-# Global state for the bot (persisted across batches)
-_closes_hist = {}          # symbol -> list of close prices (float)
-_entry_info = {}          # symbol -> {'entry_seq': int, 'entry_close': float, 'kind': str}
-_total_orders = 0         # total orders issued so far
-_last_buy_seq = None      # seq of last buy order (int)
-_last_processed_seq = -1  # last state.seq we processed for history
 
-def _rsi(closes, period):
-    """Calculate RSI over the given period. Returns float or None."""
+# Module state
+closes_history: dict = {}
+entry_info: dict = {}
+total_orders: int = 0
+last_buy_seq: int | None = None
+last_processed_seq: int = -1
+
+
+def rsi(closes: list, period: int) -> float | None:
+    """Compute RSI over closes list with given period."""
     if period < 2 or len(closes) < period + 1:
         return None
-    gains = []
-    losses = []
-    for i in range(-period, 0):
-        change = closes[i] - closes[i - 1]
-        if change > 0:
-            gains.append(change)
-            losses.append(0)
-        else:
-            gains.append(0)
-            losses.append(-change)
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    changes = [closes[i] - closes[i - 1] for i in range(-period, 0)]
+    gains = [c for c in changes if c > 0]
+    losses = [-c for c in changes if c < 0]
+    avg_gain = sum(gains) / period if gains else 0.0
+    avg_loss = sum(losses) / period if losses else 0.0
     if avg_loss == 0:
         return 100.0
-    rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
 
-def _ret(closes, k):
-    """Return simple return over k bars: (latest/close[-k-1]) - 1 or None."""
+
+def ret(closes: list, k: int) -> float | None:
+    """Compute k-bar return: closes[-1] / closes[-k-1] - 1."""
     if len(closes) < k + 2:
         return None
-    return closes[-1] / closes[-k-1] - 1
+    return closes[-1] / closes[-k - 1] - 1.0
 
-def _ema(closes, period=12):
-    """Calculate EMA for the most recent bar given full close history."""
+
+def ema(closes: list, period: int = 12) -> float | None:
+    """Compute EMA with given period."""
     if len(closes) < period:
         return None
-    alpha = 2 / (period + 1)
-    ema = sum(closes[:period]) / period  # simple SMA as seed
+    alpha = 2.0 / (period + 1)
+    sma = sum(closes[:period]) / period
+    ema_val = sma
     for price in closes[period:]:
-        ema = price * alpha + ema * (1 - alpha)
-    return ema
+        ema_val = price * alpha + ema_val * (1.0 - alpha)
+    return ema_val
 
-def on_batch(state, batch):
-    global _closes_hist, _entry_info, _total_orders, _last_buy_seq, _last_processed_seq
 
-    # ------------------------------------------------------------
-    # 1. Record bar history (once per state.seq)
-    # ------------------------------------------------------------
-    if state.seq <= _last_processed_seq:
-        # duplicate call, ignore history update
-        pass
-    else:
-        for bar in batch.get('bars', []):
-            sym = bar['symbol']
-            close = float(bar['c'])
-            _closes_hist.setdefault(sym, []).append(close)
-        _last_processed_seq = state.seq
+def on_batch(state, batch) -> list:
+    """Process a batch and return orders."""
+    global closes_history, entry_info, total_orders, last_buy_seq, last_processed_seq
 
-    # ------------------------------------------------------------
-    # Helper: compute RSI and returns per symbol
-    # ------------------------------------------------------------
-    rsi = {}
-    ret6 = {}
-    ret24 = {}
-    for sym, hist in _closes_hist.items():
-        # RSI period logic
+    # 1. Update closes history
+    if state.seq > last_processed_seq:
+        for bar in batch["bars"]:
+            sym = bar["symbol"]
+            if sym not in closes_history:
+                closes_history[sym] = []
+            raw_close = float(bar["c"])
+        if raw_close > 0:
+            closes_history[sym].append(raw_close)
+        last_processed_seq = state.seq
+
+    # 2. Compute indicators per symbol
+    indicators = {}
+    for sym in state.latest:
+        hist = closes_history.get(sym, [])
         if len(hist) >= 15:
             period = 14
         elif len(hist) >= 8:
             period = len(hist) - 1
         else:
-            period = None
-        if period:
-            rsi[sym] = _rsi(hist, period)
-        else:
-            rsi[sym] = None
-        ret6[sym] = _ret(hist, 6)
-        ret24[sym] = _ret(hist, 24)
+            period = -1
 
-    # ------------------------------------------------------------
-    # 2. Exits (must be processed before any entries)
-    # ------------------------------------------------------------
+        rsi_val = rsi(hist, period) if period >= 2 else None
+        ret6 = ret(hist, 6)
+        ret24 = ret(hist, 24)
+        indicators[sym] = {"rsi": rsi_val, "ret6": ret6, "ret24": ret24}
+
+    # 3. EXITS first
     sells = []
-    for sym, holding in state.positions.items():
-        if sym not in _entry_info:
-            continue  # safety
-        info = _entry_info[sym]
-        latest_close = float(state.latest[sym]['c'])
-        pnl = latest_close / info['entry_close'] - 1
-        age = state.seq - info['entry_seq']
-        # Determine which rule set applies (dip or mom)
-        kind = info['kind']
-        exit_trigger = False
-        if kind == 'dip':
-            if age >= 7 or pnl >= 0.04 or pnl <= -0.05:
-                exit_trigger = True
-            elif rsi.get(sym) is not None and rsi[sym] > 62:
-                exit_trigger = True
-        else:  # momentum
-            if age >= 13 or pnl >= 0.08 or pnl <= -0.04:
-                exit_trigger = True
-            elif rsi.get(sym) is not None and rsi[sym] > 78:
-                exit_trigger = True
-            elif ret6.get(sym) is not None and ret6[sym] < -0.02:
-                exit_trigger = True
-        if exit_trigger:
-            sells.append({
-                "side": "sell",
-                "symbol": sym,
-                "qty": holding['qty'],
-                "max_slippage_bps": 150,
-            })
+    exit_syms = []
+    for sym, holding in list(state.positions.items()):
+        if sym not in entry_info:
+            continue
+
+        info = entry_info[sym]
+        entry_seq = info["entry_seq"]
+        entry_close = info["entry_close"]
+        kind = info["kind"]
+
+        if sym not in state.latest:
+            continue
+        latest_close = float(state.latest[sym]["c"])
+        if latest_close <= 0:
+            continue
+        pnl = latest_close / entry_close - 1.0
+        age = state.seq - entry_seq
+
+        should_exit = False
+
+        if kind == "dip":
+            should_exit = (
+                age >= 7
+                or pnl >= 0.04
+                or pnl <= -0.05
+                or (indicators[sym]["rsi"] is not None and indicators[sym]["rsi"] > 62)
+            )
+        elif kind == "mom":
+            should_exit = (
+                age >= 13
+                or pnl >= 0.08
+                or pnl <= -0.04
+                or (indicators[sym]["rsi"] is not None and indicators[sym]["rsi"] > 78)
+                or (indicators[sym]["ret6"] is not None and indicators[sym]["ret6"] < -0.02)
+            )
+
+        if should_exit:
+            if holding.qty <= 0:
+            continue
+        sells.append({"side": "sell", "symbol": sym, "qty": holding.qty, "max_slippage_bps": 150})
+            exit_syms.append(sym)
+
     if sells:
-        # Clean entry info for sold symbols
-        for o in sells:
-            _entry_info.pop(o['symbol'], None)
-        _total_orders += len(sells)
+        for sym in exit_syms:
+            if sym in entry_info:
+                del entry_info[sym]
+        total_orders += len(sells)
         return sells
 
-    # ------------------------------------------------------------
-    # 3. Dip entries (only if no sells this batch)
-    # ------------------------------------------------------------
+    # 4. DIP ENTRIES
+    remaining_cash = int(state.cash * 0.98)
     buys = []
-    # Determine cash budget constraints
-    cash_budget = int(state.cash * 0.98)  # 98% of cash available for this batch
-    remaining_cash = cash_budget
 
-    # Identify dip candidates
-    dip_candidates = []
-    for sym in state.latest.keys():
+    # Candidates: not in positions, rsi not None and <=35, ret6 not None and <=-0.01, not (ret24 not None and >0)
+    candidates = []
+    for sym in state.latest:
         if sym in state.positions:
             continue
-        if rsi.get(sym) is None or rsi[sym] > 35:
+        ind = indicators[sym]
+        if ind["rsi"] is None:
             continue
-        if ret6.get(sym) is None or ret6[sym] > -0.01:
+        if ind["rsi"] > 35:
             continue
-        if ret24.get(sym) is not None and ret24[sym] > 0.0:
+        if ind["ret6"] is None:
             continue
-        # Score: lower is better (we want weakest)
-        score = (rsi[sym] or 0) + (ret6[sym] or 0) * 200
-        dip_candidates.append((score, sym))
-    dip_candidates.sort(key=lambda x: (x[0], x[1]))
+        if ind["ret6"] > -0.01:
+            continue
+        if ind["ret24"] is not None and ind["ret24"] > 0.0:
+            continue
 
-    for _, sym in dip_candidates:
+        score = ind["rsi"] + ind["ret6"] * 200
+        candidates.append((score, sym))
+
+    # Sort ascending by (score, symbol) - weakest first
+    candidates.sort(key=lambda x: (x[0], x[1]))
+
+    for score, sym in candidates:
         if len(state.positions) + len(buys) >= 4:
             break
-        # Determine notional size
-        weight_room = state.weight_room(sym)
-        equity_share = state.equity // 4
-        notional = min(weight_room, equity_share, remaining_cash)
-        if notional < 2_000_000:
+
+        notional = min(state.weight_room(sym), state.equity // 4, remaining_cash)
+        if notional < 2000000:
             continue
-        buys.append({
-            "side": "buy",
-            "symbol": sym,
-            "notional_quote_units": int(notional),
-            "max_slippage_bps": 150,
-        })
-        # Record entry info
-        _entry_info[sym] = {
-            "entry_seq": state.seq,
-            "entry_close": float(state.latest[sym]['c']),
-            "kind": "dip",
-        }
+
+        buys.append({"side": "buy", "symbol": sym, "notional_quote_units": notional, "max_slippage_bps": 150})
+        entry_info[sym] = {"entry_seq": state.seq, "entry_close": float(state.latest[sym]["c"]), "kind": "dip"}
         remaining_cash -= notional
-        _last_buy_seq = state.seq
+        last_buy_seq = state.seq
 
     if buys:
-        _total_orders += len(buys)
+        total_orders += len(buys)
         return buys
 
-    # ------------------------------------------------------------
-    # 4. Momentum fallback (only when no positions held)
-    # ------------------------------------------------------------
+    # 5. MOMENTUM FALLBACK (only if no positions)
     if not state.positions:
-        # Ensure enough bars elapsed since warmup
-        bars_elapsed = state.seq - state.warmup_bars
-        if bars_elapsed >= 18:
-            # Ensure at least 18 bars since last buy
-            if _last_buy_seq is None or (state.seq - _last_buy_seq) >= 18:
-                # Compute ret(12) and EMA12 per symbol
-                mom_candidates = []
-                for sym, hist in _closes_hist.items():
-                    r12 = _ret(hist, 12)
-                    if r12 is None:
-                        continue
-                    ema12 = _ema(hist, 12)
-                    latest_close = float(state.latest[sym]['c'])
-                    if ema12 is None or latest_close <= ema12:
-                        continue
-                    if rsi.get(sym) is None or not (50 <= rsi[sym] <= 72):
-                        continue
-                    if r12 <= 0.02:
-                        continue
-                    mom_candidates.append((r12, sym))
-                if mom_candidates:
-                    mom_candidates.sort(key=lambda x: -x[0])  # strongest first
-                    for r12, sym in mom_candidates[:2]:
-                        if len(state.positions) + len(buys) >= 2:
-                            break
-                        weight_room = state.weight_room(sym)
-                        equity_share = state.equity // 2
-                        notional = min(weight_room, equity_share, remaining_cash)
-                        if notional < 2_000_000:
-                            continue
-                        buys.append({
-                            "side": "buy",
-                            "symbol": sym,
-                            "notional_quote_units": int(notional),
-                            "max_slippage_bps": 150,
-                        })
-                        _entry_info[sym] = {
-                            "entry_seq": state.seq,
-                            "entry_close": latest_close,
-                            "kind": "mom",
-                        }
-                        remaining_cash -= notional
-                        _last_buy_seq = state.seq
-    if buys:
-        _total_orders += len(buys)
-        return buys
+        warmup_done_seq = state.seq - state.warmup_bars
+        can_mom = warmup_done_seq >= 18 and (last_buy_seq is None or state.seq - last_buy_seq >= 18)
 
-    # ------------------------------------------------------------
-    # 5. Default: hold cash
-    # ------------------------------------------------------------
+        if can_mom:
+            mom_candidates = []
+            for sym in state.latest:
+                hist = closes_history.get(sym, [])
+                if sym not in state.latest:
+                    continue
+                latest_close = float(state.latest[sym]["c"])
+                ret12 = ret(hist, 12)
+                ema12 = ema(hist, 12)
+                rsi_val = indicators[sym]["rsi"]
+
+                if ret12 is None or ret12 <= 0.02:
+                    continue
+                if ema12 is None or latest_close <= ema12:
+                    continue
+                if rsi_val is None or not (50 <= rsi_val <= 72):
+                    continue
+
+                mom_candidates.append((ret12, sym))
+
+            # Sort by ret12 descending, tie-break symbol ascending
+            mom_candidates.sort(key=lambda x: (-x[0], x[1]))
+
+            for ret12_val, sym in mom_candidates:
+                if len(state.positions) + len(buys) >= 2:
+                    break
+
+                notional = min(state.weight_room(sym), state.equity // 2, remaining_cash)
+                if notional < 2000000:
+                    continue
+
+                buys.append({"side": "buy", "symbol": sym, "notional_quote_units": notional, "max_slippage_bps": 150})
+                entry_info[sym] = {"entry_seq": state.seq, "entry_close": float(state.latest[sym]["c"]), "kind": "mom"}
+                remaining_cash -= notional
+                last_buy_seq = state.seq
+
+            if buys:
+                total_orders += len(buys)
+                return buys
+
+    # 6. Else return []
     return []
+
 
 if __name__ == "__main__":
     makefun_bars.run(on_batch)
